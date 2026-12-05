@@ -81,7 +81,7 @@ class Sandbox:
     def args(self, *command: str) -> list[str]:
         """``expq`` arguments pointing at this sandbox (fast polling)."""
         base = ["--queue", str(self.queue), "--results-dir", str(self.results)]
-        if command and command[0] == "run":
+        if command and command[0] in ("run", "run-once"):
             return [*base, *command, "--poll", "0.05"]
         return [*base, *command]
 
@@ -96,6 +96,8 @@ def no_ambient_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     """The suite never reads the developer's own ``EXPQ_*`` settings."""
     monkeypatch.delenv("EXPQ_RESULTS_DIR", raising=False)
     monkeypatch.delenv("EXPQ_DATA_DIR", raising=False)
+    monkeypatch.delenv("EXPQ_LEDGER_DIR", raising=False)
+    monkeypatch.delenv("EXPQ_PRIORITY", raising=False)
 
 
 @pytest.fixture

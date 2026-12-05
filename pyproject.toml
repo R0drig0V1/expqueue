@@ -1,6 +1,6 @@
 [project]
 name = "expqueue"
-version = "0.1.0"
+version = "0.2.0"
 description = "Serial, resumable runner for heavy batch jobs declared in a tracked queue.toml"
 readme = "README.md"
 license = "MIT"

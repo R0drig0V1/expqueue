@@ -18,6 +18,19 @@ the summed ``memory`` estimates of the running jobs plus its own would exceed ha
 physical memory (a job whose estimate alone exceeds it fails without starting). The cap counts
 only the queue's own jobs, so a machine loaded by someone else still runs one job at nice 19.
 
+With a machine-wide ledger (``--ledger-dir`` / ``$EXPQ_LEDGER_DIR``, :mod:`expqueue.ledger`)
+the memory cap is the ledger's instead: before a job starts, its CPUs, memory and GPU are
+taken from the ledger in one all-or-nothing request that waits for its turn among every
+runner of the machine. The job inherits the descriptors that hold its units, so they stay
+taken while any process of the job lives, even if the runner dies. Every job is told its cap
+in ``EXPQ_CPUS``, ``EXPQ_MEMORY_BYTES`` and, with a GPU grant, ``EXPQ_GPU_MEMORY_BYTES``,
+``EXPQ_GPU_MEMORY_MIB`` and ``EXPQ_GPU_FRACTION`` (also the ``{cpus}``, ``{gpu_mib}`` and
+``{gpu_fraction}`` placeholders).
+
+``run_once`` runs one named job now, whatever its status, as a runner of its own: it waits
+up to a deadline for the runner lock and for its turn in the ledger, then exits with the
+job's outcome (for timers: the same job again on every tick).
+
 Each job runs as ``Popen(argv_list)`` (never through a shell) in its own session (process
 group), with ``nice`` applied in the child before ``exec``, stdin from /dev/null, and stdout
 / stderr to ``<results>/<id>/stdout.log`` / ``stderr.log``. The process group is killed when
@@ -44,7 +57,9 @@ import datetime as dt
 import fnmatch
 import hashlib
 import json
+import math
 import os
+import random
 import re
 import shlex
 import shutil
@@ -60,6 +75,18 @@ from types import FrameType
 from typing import IO, Any
 
 from expqueue.durable import sync_job, verify_manifest
+from expqueue.ledger import (
+    CAPACITY_SHARE,
+    GIB,
+    MIB,
+    Grant,
+    Ledger,
+    LedgerError,
+    Request,
+    Waiter,
+    cpu_count,
+    physical_memory,
+)
 from expqueue.queuefile import (
     PLACEHOLDER_ENV,
     Job,
@@ -73,6 +100,7 @@ from expqueue.state import (
     FINISHED_BAD,
     RUNNABLE,
     JobRecord,
+    LockedError,
     Paths,
     RunnerLock,
     State,
@@ -89,28 +117,22 @@ EXIT_USAGE = 2
 EXIT_LOCKED = 3
 EXIT_STOPPED = 4
 EXIT_BLOCKED = 5  # nothing failed, but selected jobs were left waiting for their 'after' jobs
+EXIT_WAIT_TIMEOUT = 6  # run-once: the job did not get its turn before the deadline
 EXIT_INTERRUPTED = 130
 
 DEFAULT_NICE = 19
 # Environment variable behind the ``{data_dir}`` placeholder (required when it is used).
 DATA_DIR_ENV = PLACEHOLDER_ENV["data_dir"]
-# Share of the machine the queue may use: never more than 50%.
-CAPACITY_SHARE = 0.5
-
-
-def cpu_count() -> int:
-    """CPUs this process may run on (the affinity mask where the OS has one), at least 1."""
-    if hasattr(os, "sched_getaffinity"):
-        return max(1, len(os.sched_getaffinity(0)))
-    return max(1, os.cpu_count() or 1)
-
-
-def physical_memory() -> int | None:
-    """Physical memory in bytes (``sysconf``), or None where it cannot be read."""
-    try:
-        return int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
-    except (ValueError, OSError, AttributeError):
-        return None
+# Environment variables that tell a job its cap; never inherited from the runner's own.
+CAP_ENV = (
+    "EXPQ_CPUS",
+    "EXPQ_MEMORY_BYTES",
+    "EXPQ_GPU_MEMORY_BYTES",
+    "EXPQ_GPU_MEMORY_MIB",
+    "EXPQ_GPU_FRACTION",
+)
+# Longest pause between two tries for the ledger while a job waits for its turn.
+LEDGER_MAX_BACKOFF_S = 2.0
 
 
 def max_parallel_jobs() -> int:
@@ -207,6 +229,29 @@ def data_dir_from_env() -> Path | None:
     return Path(env).expanduser() if env else None
 
 
+def job_request(job: Job) -> Request:
+    """What ``job`` takes from the ledger: its CPUs, memory and GPU in whole units."""
+    return Request.for_job(job.cpus, job.memory_bytes, job.gpu_bytes)
+
+
+def cap_env(job: Job, grant: Grant | None, *, ledger: bool) -> dict[str, str]:
+    """The environment that tells ``job`` its cap (:data:`CAP_ENV`).
+
+    ``EXPQ_CPUS`` always; ``EXPQ_MEMORY_BYTES`` when the job has a memory estimate (the
+    granted whole GiB with a ledger); the GPU variables with a GPU grant. The fraction is the
+    grant over the card's total memory from ``ledger.toml``, rounded down.
+    """
+    env = {"EXPQ_CPUS": str(job.cpus)}
+    if job.memory_bytes:
+        memory = math.ceil(job.memory_bytes / GIB) * GIB if ledger else job.memory_bytes
+        env["EXPQ_MEMORY_BYTES"] = str(memory)
+    if grant is not None and grant.request.gpu:
+        env["EXPQ_GPU_MEMORY_BYTES"] = str(grant.gpu_bytes)
+        env["EXPQ_GPU_MEMORY_MIB"] = str(grant.gpu_bytes // MIB)
+        env["EXPQ_GPU_FRACTION"] = grant.gpu_fraction
+    return env
+
+
 def _job_texts(job: Job) -> list[str]:
     """Every string of ``job`` in which placeholders are expanded."""
     return [*job.argv, *job.env.values(), *job.outputs]
@@ -239,7 +284,7 @@ def base_env() -> dict[str, str]:
     jobs must not inherit that (``uv run`` in another project would warn, ``python`` would
     resolve to the runner's interpreter), so both are removed.
     """
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items() if k not in CAP_ENV}
     venv = env.pop("VIRTUAL_ENV", None)
     if venv:
         venv_bin = str(Path(venv) / "bin")
@@ -366,6 +411,17 @@ class Runner:
     boot: str | None = None
     reload_error: str | None = None
     memory_cap: int | None = None
+    ledger: Ledger | None = None
+    priority: int = 0
+    force: str | None = None  # run-once: the one job to run, whatever its status
+    wait_deadline: float | None = None  # run-once: monotonic deadline for the job's turn
+    force_started: bool = False
+    waiter: Waiter | None = None
+    waiter_job: str | None = None
+    grant: Grant | None = None  # granted to the job about to start
+    grants: dict[str, Grant] = field(default_factory=dict)
+    next_try: float = 0.0
+    backoff: float = 0.0
 
     def log(self, message: str) -> None:
         """Print a timestamped progress line and append it to ``runner.log``."""
@@ -396,7 +452,14 @@ class Runner:
         return not self.only or any(fnmatch.fnmatchcase(job_id, p) for p in self.only)
 
     def candidates(self, state: State) -> list[Job]:
-        """Selected jobs left to run (``pending`` / ``interrupted``, not running), file order."""
+        """Selected jobs left to run (``pending`` / ``interrupted``, not running), file order.
+
+        For ``run-once``: the forced job, whatever its status, until it has started.
+        """
+        if self.force is not None:
+            if self.force_started:
+                return []
+            return [j for j in self.queue.jobs if j.id == self.force]
         return [
             j
             for j in self.queue.jobs
@@ -435,6 +498,61 @@ class Runner:
         if self.memory_cap is None or job.memory_bytes is None:
             return True
         return self.running_memory() + job.memory_bytes <= self.memory_cap
+
+    # --- the machine-wide ledger -----------------------------------------------------------
+
+    def follow(self, head: Job | None) -> None:
+        """Withdraw the ledger ticket unless it is for ``head``, the next job to start."""
+        if self.waiter is not None and (head is None or head.id != self.waiter_job):
+            self.waiter.cancel()
+            self.waiter = None
+            self.waiter_job = None
+
+    def admit(self, job: Job) -> bool:
+        """Whether ``job`` may start now: the memory cap, or a grant from the ledger.
+
+        With a ledger, a ticket keeps the job's place while it waits; tries back off from
+        the poll interval to :data:`LEDGER_MAX_BACKOFF_S`. The grant is kept in ``grant``
+        for :meth:`start`.
+        """
+        if self.ledger is None:
+            return self.fits(job)
+        now = time.monotonic()
+        if self.waiter is None:
+            self.waiter = Waiter(
+                self.ledger,
+                job_request(job),
+                priority=self.priority,
+                label=f"{job.id} ({self.paths.results_dir})",
+            )
+            self.waiter_job = job.id
+            self.next_try, self.backoff = now, self.poll_s
+        if now < self.next_try:
+            return False
+        first = self.waiter.ticket is None
+        try:
+            grant = self.waiter.attempt()
+        except LedgerError:  # the budget shrank under it: _too_big fails it next time
+            return False
+        if grant is None:
+            if first:
+                self.log(
+                    f"waiting for the ledger: {job.id} needs {self.waiter.request.describe()}; "
+                    f"{self.waiter.ahead} request(s) ahead"
+                )
+            self.backoff = min(self.backoff * 2, LEDGER_MAX_BACKOFF_S)
+            self.next_try = now + self.backoff * random.uniform(0.5, 1.0)  # noqa: S311
+            return False
+        self.waiter = None
+        self.waiter_job = None
+        self.grant = grant
+        return True
+
+    def drop_grant(self) -> None:
+        """Release a grant that no job took (its job failed before it started)."""
+        if self.grant is not None:
+            self.grant.release()
+            self.grant = None
 
     # --- recovery ------------------------------------------------------------------------
 
@@ -524,6 +642,11 @@ class Runner:
         }
         if (data_dir := data_dir_from_env()) is not None:
             values["data_dir"] = str(data_dir)
+        cap = cap_env(job, self.grant, ledger=self.ledger is not None)
+        values["cpus"] = cap["EXPQ_CPUS"]
+        if "EXPQ_GPU_FRACTION" in cap:
+            values["gpu_mib"] = cap["EXPQ_GPU_MEMORY_MIB"]
+            values["gpu_fraction"] = cap["EXPQ_GPU_FRACTION"]
         try:
             argv = [expand(a, values) for a in job.argv]
             overrides = {k: expand(v, values) for k, v in job.env.items()}
@@ -539,6 +662,7 @@ class Runner:
         cwd = (root / job.cwd).resolve()
         env = base_env()
         env.update(overrides)
+        env.update(cap)  # after the queue's own values: a job cannot raise its cap
         state = read_state(self.paths)
         attempt = int(state["jobs"].get(job.id, {}).get("attempts", 0)) + 1
         commit, dirty = git_info(root)
@@ -572,6 +696,13 @@ class Runner:
             "program": None,
             "missing_outputs": [],
             "files": None,
+            "resources": {
+                "ledger": str(self.ledger.directory) if self.ledger else None,
+                "priority": self.priority if self.ledger else None,
+                "request": job_request(job).as_dict(),
+                "units": self.grant.units if self.grant else None,
+                "cap_env": cap,
+            },
         }
         self._record(
             job,
@@ -618,6 +749,8 @@ class Runner:
                 stderr=stderr,
                 start_new_session=True,
                 preexec_fn=_set_priority(self.nice),  # safe: the runner has no threads
+                # The job holds its ledger units too, so they outlive a crashed runner.
+                pass_fds=self.grant.fds if self.grant else (),
             )
         except OSError as exc:
             for f in files:
@@ -625,6 +758,9 @@ class Runner:
             self._fail_to_start(job, job_dir, meta, f"could not start: {exc}")
             return
         meta["pid"] = proc.pid
+        if self.grant is not None:
+            self.grants[job.id] = self.grant
+            self.grant = None
         write_json_atomic(job_dir / "job.json", meta)
         self._record(job, pid=proc.pid, started_epoch=wall_start)
         self.running[job.id] = _Running(
@@ -677,6 +813,8 @@ class Runner:
             _killpg(r.proc.pid, signal.SIGKILL)
             for f in r.files:
                 f.close()
+            if (grant := self.grants.pop(job_id, None)) is not None:
+                grant.release()
             del self.running[job_id]
             self.finish(r, r.proc.returncode, rusage)
 
@@ -731,15 +869,29 @@ class Runner:
         )
 
     def _too_big(self, job: Job) -> bool:
-        """Fail ``job`` without starting it if its memory estimate alone exceeds the cap."""
-        if self.memory_cap is None or job.memory_bytes is None:
+        """Fail ``job`` without starting it if it can never fit (memory cap or ledger budget)."""
+        if self.ledger is not None:
+            try:
+                self.ledger.budget().check(job_request(job))
+                return False
+            except LedgerError as exc:
+                reason = f"{exc} ({self.ledger.directory})"
+        elif job.gpu_bytes is not None:
+            reason = "declares gpu but no ledger is set (--ledger-dir or $EXPQ_LEDGER_DIR)"
+        elif (
+            self.memory_cap is None
+            or job.memory_bytes is None
+            or job.memory_bytes <= self.memory_cap
+        ):
             return False
-        if job.memory_bytes <= self.memory_cap:
-            return False
-        reason = (
-            f"memory estimate {job.memory_bytes / 2**30:.1f} GB exceeds the queue's cap of "
-            f"{self.memory_cap / 2**30:.1f} GB ({CAPACITY_SHARE:.0%} of physical memory)"
-        )
+        else:
+            reason = (
+                f"memory estimate {job.memory_bytes / 2**30:.1f} GB exceeds the queue's cap of "
+                f"{self.memory_cap / 2**30:.1f} GB ({CAPACITY_SHARE:.0%} of physical memory)"
+            )
+        self.follow(None)
+        if self.force is not None:
+            self.force_started = True  # it will not run: run-once ends as failed
         self._record(job, status="failed", reason=reason, ended=now_iso(), exit_code=None)
         self.bad_this_run += 1
         self.log(f"FAILED {job.id}: {reason}")
@@ -781,6 +933,13 @@ class Runner:
 
     def _finish(self, draining: bool) -> int:
         """End the run when nothing is running and nothing may start; return the exit code."""
+        if (
+            self.force is not None
+            and not self.force_started
+            and not self.candidates(read_state(self.paths))
+        ):
+            self.log(f"{self.force} is no longer in the queue file; nothing was run")
+            return EXIT_USAGE
         state = read_state(self.paths)
         left = self.runnable(state)
         blocked = [j for j in self.candidates(state) if j not in left]
@@ -819,17 +978,51 @@ class Runner:
                 if not draining and len(self.running) < self.max_jobs:
                     self.reload()
                     todo = self.runnable(read_state(self.paths))
-                    if todo and self._too_big(todo[0]):
+                    head = todo[0] if todo else None
+                    self.follow(head)
+                    if head is not None and self._too_big(head):
                         continue  # failed without starting; look at the next one
-                    if todo and self.fits(todo[0]):
-                        if self._lost_dependencies(todo[0]):
+                    if head is not None and self.admit(head):
+                        if self._lost_dependencies(head):
+                            self.drop_grant()
                             continue  # a dependency was failed; the job is blocked now
-                        self.start(todo[0])
+                        self.start(head)
+                        self.force_started = self.force is not None
+                        self.drop_grant()  # kept only if the job did not start
                         continue  # fill the remaining slots before sleeping
                     # Strict file order: a job waiting for memory is not overtaken.
-                if not self.running:
+                else:
+                    self.follow(None)  # no ticket while no job may start
+                if not self.running and self.waiter is None:  # not waiting for the ledger
                     return self._finish(draining)
+                if self._wait_expired():  # checked after a try: --wait 0 still tries once
+                    return EXIT_WAIT_TIMEOUT
             time.sleep(self.poll_s)
+
+    def _wait_expired(self) -> bool:
+        """run-once: True (and the ticket withdrawn) once its job missed the deadline."""
+        if (
+            self.wait_deadline is None
+            or self.force_started
+            or self.running
+            or time.monotonic() < self.wait_deadline
+        ):
+            return False
+        self.follow(None)
+        self.log(f"{self.force} did not get its turn before the deadline; it was not run")
+        return True
+
+    def _lock(self) -> RunnerLock:
+        """Take the runner lock; run-once waits for it until its deadline."""
+        lock = RunnerLock(self.paths)
+        while True:
+            try:
+                lock.acquire()
+                return lock
+            except LockedError:
+                if self.wait_deadline is None or time.monotonic() >= self.wait_deadline:
+                    raise
+                time.sleep(min(1.0, max(self.poll_s, 0.05)))
 
     def run(self) -> int:
         """Lock, recover, install signal handlers, loop; always release the lock."""
@@ -841,8 +1034,7 @@ class Runner:
                 "results must stay outside git"
             )
         self.paths = Paths(results)
-        lock = RunnerLock(self.paths)
-        lock.acquire()
+        lock = self._lock()
         handled = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
         previous = {s: signal.getsignal(s) for s in handled}
         try:
@@ -851,10 +1043,15 @@ class Runner:
             with contextlib.suppress(FileNotFoundError):
                 self.paths.stop_file.unlink()  # a stale request must not stop a new run
             self.boot = boot_id()
-            cap = "unknown" if self.memory_cap is None else f"{self.memory_cap / 2**30:.1f} GB"
+            if self.ledger is not None:
+                cap = f"ledger {self.ledger.directory} (priority {self.priority})"
+            elif self.memory_cap is None:
+                cap = "memory cap unknown"
+            else:
+                cap = f"memory cap {self.memory_cap / 2**30:.1f} GB"
             self.log(
                 f"runner pid {os.getpid()}, queue {self.queue.path}, results "
-                f"{results}, max jobs {self.max_jobs}, nice {self.nice}, memory cap {cap}"
+                f"{results}, max jobs {self.max_jobs}, nice {self.nice}, {cap}"
             )
             self.recover()
             return self.loop()
@@ -864,9 +1061,33 @@ class Runner:
             # and the next runner reruns them.
             for r in self.running.values():
                 _killpg(r.proc.pid, signal.SIGTERM)
+            self.follow(None)
+            self.drop_grant()
+            for grant in self.grants.values():
+                grant.release()  # the jobs keep their own copies until they exit
             for s, handler in previous.items():
                 signal.signal(s, handler)
             lock.release()
+
+
+def _check_settings(queue: Queue, only: Sequence[str], ledger: Ledger | None) -> None:
+    """Refuse, before any job starts, a selection that needs a setting that is not there."""
+    selected = [
+        j for j in queue.jobs if not only or any(fnmatch.fnmatchcase(j.id, p) for p in only)
+    ]
+    if data_dir_from_env() is None:
+        texts = list(queue.provenance)
+        for j in selected:
+            texts += _job_texts(j)
+        if uses_placeholder(texts, "data_dir"):
+            raise QueueError(
+                f"{queue.path} uses {{data_dir}} but ${DATA_DIR_ENV} is not set (it has no default)"
+            )
+    if ledger is None and (gpu := [j.id for j in selected if j.gpu_bytes is not None]):
+        raise QueueError(
+            f"job(s) {', '.join(gpu)} declare gpu, which needs the machine-wide ledger: "
+            "pass --ledger-dir or set $EXPQ_LEDGER_DIR"
+        )
 
 
 def run_queue(
@@ -878,15 +1099,23 @@ def run_queue(
     only: Sequence[str] = (),
     poll_s: float = 0.1,
     out: IO[str] | None = None,
+    ledger_dir: Path | None = None,
+    priority: int = 0,
 ) -> int:
     """Run the queue until it is empty, stopped or interrupted; return the exit code.
 
+    With ``ledger_dir``, every job first takes its CPUs, memory and GPU from that
+    machine-wide ledger, at ``priority``; without it, the per-runner memory cap of v0.1.0
+    applies and a selected job that declares ``gpu`` is refused.
+
     Raises :class:`~expqueue.queuefile.QueueError` for an invalid queue file, a results
     directory inside the repository, ``max_jobs < 1`` or above :func:`max_parallel_jobs`
-    (half the CPUs), ``nice`` outside 0-20, an ``--only`` pattern that matches no job or a
+    (half the CPUs), ``nice`` outside 0-20, an ``--only`` pattern that matches no job, a
     ``{data_dir}`` placeholder (in a selected job or in ``provenance``) while
-    ``$EXPQ_DATA_DIR`` is not set, and :class:`~expqueue.state.LockedError` if another
-    runner is active (the CLI maps them to exit codes 2 and 3).
+    ``$EXPQ_DATA_DIR`` is not set or a ``gpu`` job without a ledger,
+    :class:`~expqueue.ledger.LedgerError` for a missing or invalid ledger, and
+    :class:`~expqueue.state.LockedError` if another runner is active (the CLI maps them to
+    exit codes 2, 2 and 3).
     """
     if max_jobs < 1:
         raise QueueError(f"--jobs must be at least 1, got {max_jobs}")
@@ -901,15 +1130,8 @@ def run_queue(
     for pattern in only:  # a typo in --only would otherwise silently run nothing
         if not any(fnmatch.fnmatchcase(j.id, pattern) for j in queue.jobs):
             raise QueueError(f"--only {pattern!r} matches no job of {queue.path}")
-    if data_dir_from_env() is None:
-        texts = list(queue.provenance)
-        for j in queue.jobs:
-            if not only or any(fnmatch.fnmatchcase(j.id, p) for p in only):
-                texts += _job_texts(j)
-        if uses_placeholder(texts, "data_dir"):
-            raise QueueError(
-                f"{queue.path} uses {{data_dir}} but ${DATA_DIR_ENV} is not set (it has no default)"
-            )
+    ledger = Ledger(ledger_dir) if ledger_dir is not None else None
+    _check_settings(queue, only, ledger)
     runner = Runner(
         Path(queue_path),
         queue,
@@ -919,6 +1141,58 @@ def run_queue(
         tuple(only),
         poll_s,
         out if out is not None else sys.stdout,
-        memory_cap=memory_budget(),
+        memory_cap=None if ledger else memory_budget(),
+        ledger=ledger,
+        priority=priority,
+    )
+    return runner.run()
+
+
+def run_once(
+    queue_path: Path,
+    paths: Paths,
+    job_id: str,
+    *,
+    wait_s: float,
+    nice: int = DEFAULT_NICE,
+    poll_s: float = 0.1,
+    out: IO[str] | None = None,
+    ledger_dir: Path | None = None,
+    priority: int = 0,
+) -> int:
+    """Run the job ``job_id`` once now, whatever its status; return the exit code.
+
+    For jobs started by a timer: a ``done`` job runs again (the earlier attempt moves to
+    ``attempts/``). It waits up to ``wait_s`` seconds for the runner lock and for its turn
+    in the ledger; past that it exits :data:`EXIT_WAIT_TIMEOUT` (6) without running and
+    without changing the job's record (or :data:`EXIT_LOCKED` if another runner still has
+    the lock). Otherwise the exit code is ``expq run``'s for that one job: 0 done, 1 failed
+    or timed out, 5 its ``after`` jobs are not done, 130 interrupted. A ``skipped`` job is
+    refused, as is an unknown id (:class:`~expqueue.queuefile.QueueError`, exit 2).
+    """
+    if not 0 <= nice <= 20:
+        raise QueueError(f"--nice must be between 0 and 20, got {nice}")
+    if wait_s < 0:
+        raise QueueError(f"--wait must not be negative, got {wait_s}")
+    queue = load_queue(Path(queue_path))
+    queue.job(job_id)  # raises for an unknown id
+    if job_status(read_state(paths), job_id) == "skipped":
+        raise QueueError(f"{job_id} is skipped; 'expq retry {job_id}' first")
+    ledger = Ledger(ledger_dir) if ledger_dir is not None else None
+    _check_settings(queue, [job_id], ledger)
+    runner = Runner(
+        Path(queue_path),
+        queue,
+        paths,
+        1,
+        nice,
+        (job_id,),
+        poll_s,
+        out if out is not None else sys.stdout,
+        memory_cap=None if ledger else memory_budget(),
+        ledger=ledger,
+        priority=priority,
+        force=job_id,
+        wait_deadline=time.monotonic() + wait_s,
     )
     return runner.run()

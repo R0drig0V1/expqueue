@@ -1,4 +1,4 @@
-"""Command line of the job queue: ``expq run | status | list | retry | skip | stop``.
+"""Command line of the job queue: ``expq run | run-once | status | list | retry | skip | stop``.
 
 Examples (with ``EXPQ_RESULTS_DIR`` set, from the directory of ``queue.toml`` or below it;
 full guide in ``README.md``)::
@@ -12,16 +12,21 @@ full guide in ``README.md``)::
     expq skip eval-b               # never run it (until retried)
     expq stop                      # drain: finish the running job, start no new one
     expq stop --now                # SIGTERM the runner: jobs interrupted, rerun later
+    expq run-once embed --wait 1h  # run one job now, after its turn in the ledger
+    expq ledger                    # the machine-wide ledger: budget, holders, waiting
+    expq ledger init --group gpu   # create the ledger directory, shared by a group
 
 Global options: ``--queue PATH`` (default: ``queue.toml`` in the current directory or the
-nearest parent that has one) and ``--results-dir DIR`` (default ``$EXPQ_RESULTS_DIR``). The
-results directory is required and has no built-in default: it holds the runner lock, so two
-projects must never share one.
+nearest parent that has one), ``--results-dir DIR`` (default ``$EXPQ_RESULTS_DIR``) and
+``--ledger-dir DIR`` (default ``$EXPQ_LEDGER_DIR``; without one, each runner keeps its own
+50 % cap). The results directory is required, except by ``ledger``, and has no built-in
+default: it holds the runner lock, so two projects must never share one.
 
 Exit codes: 0 ok; 1 at least one job failed or timed out in this run; 2 bad arguments,
 invalid queue file or unknown job id; 3 another runner is active, or the job is running;
-4 stopped on request (``stop``) with jobs left; 130 interrupted by a signal (jobs that were
-running are marked ``interrupted`` and rerun by the next ``run``).
+4 stopped on request (``stop``) with jobs left; 5 jobs left waiting for their ``after`` jobs;
+6 ``run-once`` did not get its turn before ``--wait``; 130 interrupted by a signal (jobs that
+were running are marked ``interrupted`` and rerun by the next ``run``).
 """
 
 from __future__ import annotations
@@ -36,13 +41,25 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from expqueue.queuefile import Queue, QueueError, load_queue
+from expqueue.ledger import (
+    LEDGER_DIR_ENV,
+    PRIORITY_ENV,
+    RESOURCES,
+    Ledger,
+    LedgerError,
+    init_ledger,
+    ledger_dir_from_env,
+    parse_priority,
+    priority_from_env,
+)
+from expqueue.queuefile import Queue, QueueError, load_queue, parse_duration
 from expqueue.runner import (
     DEFAULT_NICE,
     EXIT_LOCKED,
     EXIT_OK,
     EXIT_USAGE,
     format_duration,
+    run_once,
     run_queue,
 )
 from expqueue.state import (
@@ -87,6 +104,56 @@ def resolve_results_dir(option: Path | None) -> Path:
             "(one directory per project, outside the repository)"
         )
     return results.expanduser()
+
+
+def resolve_ledger_dir(option: Path | None) -> Path | None:
+    """The ledger directory: ``--ledger-dir`` if given, else ``$EXPQ_LEDGER_DIR``, else None."""
+    ledger = option or ledger_dir_from_env()
+    return ledger.expanduser() if ledger else None
+
+
+def resolve_priority(option: str | None) -> int:
+    """``--priority`` if given, else ``$EXPQ_PRIORITY``, else ``dev`` (0)."""
+    return parse_priority(option) if option is not None else priority_from_env()
+
+
+def cmd_ledger(directory: Path | None, action: str, as_json: bool, group: str | None) -> int:
+    """``expq ledger``: print the ledger's state, or ``init`` its directory."""
+    if directory is None:
+        print(f"expq: no ledger: pass --ledger-dir or set ${LEDGER_DIR_ENV}", file=sys.stderr)
+        return EXIT_USAGE
+    if action == "init":
+        for done in init_ledger(directory, group):
+            print(done)
+        return EXIT_OK
+    snap = Ledger(directory).snapshot()
+    if as_json:
+        print(json.dumps(snap, indent=2))
+        return EXIT_OK
+    print(f"ledger: {snap['ledger_dir']}")
+    print(f"{'resource':<8} {'budget':>6} {'fixed':>5} {'held':>5} {'free':>5}")
+    for r in RESOURCES:
+        fixed = snap["budget"][r] - snap["allocatable"][r]
+        print(f"{r:<8} {snap['budget'][r]:>6} {fixed:>5} {snap['held'][r]:>5} {snap['free'][r]:>5}")
+    print("(cpu in CPUs, memory and gpu in GiB)")
+    for f in snap["fixed"]:
+        print(f"fixed   {f['name']}: cpu {f['cpu']}, memory {f['memory']}, gpu {f['gpu']}")
+
+    def line(kind: str, e: dict[str, Any]) -> str:
+        req = e.get("request", {})
+        need = ", ".join(f"{r} {req.get(r, 0)}" for r in RESOURCES)
+        return (
+            f"{kind} pid {e.get('pid')} uid {e.get('uid')} priority {e.get('priority')} "
+            f"since {e.get('since')}: {need}  {e.get('label', '')}"
+        )
+
+    for e in snap["holders"]:
+        print(line("holds  ", e))
+    for e in snap["waiting"]:
+        print(line("waits  ", e))
+    if not snap["holders"] and not snap["waiting"]:
+        print("no holders, nobody waiting")
+    return EXIT_OK
 
 
 def _effective_status(state: State, job_id: str, runner_alive: bool) -> str:
@@ -304,6 +371,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help=f"results directory, required (default: ${RESULTS_DIR_ENV}; no built-in default)",
     )
+    parser.add_argument(
+        "--ledger-dir",
+        type=Path,
+        help=f"machine-wide ledger shared by every runner (default: ${LEDGER_DIR_ENV}; "
+        "without one, each runner caps only its own jobs)",
+    )
+    priority_help = (
+        f"order in the ledger: production, dev or an integer, higher first "
+        f"(default: ${PRIORITY_ENV}, else dev)"
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     p_run = sub.add_parser("run", help="run the jobs left, in file order")
     p_run.add_argument(
@@ -326,7 +403,26 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="GLOB",
         help="run only jobs whose id matches (repeatable)",
     )
+    p_run.add_argument("--priority", help=priority_help)
     p_run.add_argument("--poll", type=float, default=0.5, help=argparse.SUPPRESS)
+    p_once = sub.add_parser(
+        "run-once", help="run one job now, whatever its status, after its turn in the ledger"
+    )
+    p_once.add_argument("id")
+    p_once.add_argument(
+        "--wait",
+        default="1h",
+        help="how long to wait for the runner lock and the ledger, e.g. 90s, 45m, 2h "
+        "(default 1h; then exit 6 without running)",
+    )
+    p_once.add_argument(
+        "--nice",
+        type=int,
+        default=DEFAULT_NICE,
+        help=f"niceness of the job (default {DEFAULT_NICE})",
+    )
+    p_once.add_argument("--priority", help=priority_help)
+    p_once.add_argument("--poll", type=float, default=0.5, help=argparse.SUPPRESS)
     p_status = sub.add_parser("status", help="progress of the queue")
     p_status.add_argument("--json", action="store_true", help="machine-readable output")
     sub.add_parser("list", help="the jobs of the queue file")
@@ -337,6 +433,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_skip.add_argument("ids", nargs="+")
     p_stop = sub.add_parser("stop", help="drain the runner (or --now: interrupt it)")
     p_stop.add_argument("--now", action="store_true", help="SIGTERM the runner")
+    p_ledger = sub.add_parser("ledger", help="the machine-wide ledger (status, or init)")
+    p_ledger.add_argument("action", nargs="?", choices=["status", "init"], default="status")
+    p_ledger.add_argument("--json", action="store_true", help="machine-readable status")
+    p_ledger.add_argument("--group", help="init: the group that shares the ledger")
     return parser
 
 
@@ -344,6 +444,9 @@ def main(argv: list[str] | None = None) -> int:
     """Entry point of the ``expq`` script; returns the exit code."""
     args = build_parser().parse_args(argv)
     try:
+        ledger_dir = resolve_ledger_dir(args.ledger_dir)
+        if args.command == "ledger":
+            return cmd_ledger(ledger_dir, args.action, args.json, args.group)
         paths = Paths(resolve_results_dir(args.results_dir))
         if args.command == "stop":
             return cmd_stop(paths, args.now)
@@ -356,6 +459,19 @@ def main(argv: list[str] | None = None) -> int:
                 nice=args.nice,
                 only=args.only,
                 poll_s=args.poll,
+                ledger_dir=ledger_dir,
+                priority=resolve_priority(args.priority),
+            )
+        if args.command == "run-once":
+            return run_once(
+                queue_path,
+                paths,
+                args.id,
+                wait_s=parse_duration(args.wait, "--wait"),
+                nice=args.nice,
+                poll_s=args.poll,
+                ledger_dir=ledger_dir,
+                priority=resolve_priority(args.priority),
             )
         queue = load_queue(queue_path)
         if args.command == "status":
@@ -365,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "retry":
             return cmd_retry(queue, paths, args.ids, args.failed)
         return cmd_skip(queue, paths, args.ids)
-    except QueueError as exc:
+    except (QueueError, LedgerError) as exc:
         print(f"expq: {exc}", file=sys.stderr)
         return EXIT_USAGE
     except LockedError as exc:
