@@ -24,6 +24,8 @@ command line, so what runs is what was reviewed and committed. Layout (all keys 
     timeout = "30m"
     estimate = "8m"                  # optional, for status / list
     memory = "2G"                    # optional peak-memory estimate (also in [defaults])
+    cpus = 1                         # optional CPUs it takes from the ledger (default 1)
+    gpu = "24G"                      # optional GPU memory (needs a machine-wide ledger)
     after = ["other-job"]            # optional: start only once these earlier jobs are done
 
 ``argv`` must be a list of strings: a single string (a shell command line) is rejected, and
@@ -34,6 +36,8 @@ The placeholders ``{job_dir}``, ``{repo}``, ``{results_dir}`` and ``{data_dir}``
 (``$EXPQ_DATA_DIR``, required as soon as a selected job or ``provenance`` uses it; there is
 no default) are replaced in argv, env values, outputs and provenance by plain string
 substitution; any other ``{name}`` is an error (a typo would otherwise reach the program).
+``{cpus}``, ``{gpu_mib}`` and ``{gpu_fraction}`` are the job's cap (the last two only in a job
+that declares ``gpu``), for options such as ``--gpu-memory-utilization {gpu_fraction}``.
 Every validation failure raises :class:`QueueError` with the job id and the offending key.
 """
 
@@ -48,7 +52,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-PLACEHOLDERS = ("job_dir", "repo", "results_dir", "data_dir")
+PLACEHOLDERS = ("job_dir", "repo", "results_dir", "data_dir", "cpus", "gpu_mib", "gpu_fraction")
+# Placeholders that only a job declaring ``gpu`` may use (their value is its GPU grant).
+GPU_PLACEHOLDERS = ("gpu_mib", "gpu_fraction")
 # Placeholders whose value is a required environment variable of the runner (no default).
 PLACEHOLDER_ENV = {"data_dir": "EXPQ_DATA_DIR"}
 # "{{" and "}}" are escapes for literal braces; "{name}" is a placeholder.
@@ -59,8 +65,20 @@ _SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)([KMG])$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 _QUEUE_KEYS = {"root", "programs", "kill_grace", "provenance"}
-_DEFAULT_KEYS = {"timeout", "env", "memory"}
-_JOB_KEYS = {"id", "cwd", "argv", "env", "outputs", "timeout", "estimate", "memory", "after"}
+_DEFAULT_KEYS = {"timeout", "env", "memory", "cpus", "gpu"}
+_JOB_KEYS = {
+    "id",
+    "cwd",
+    "argv",
+    "env",
+    "outputs",
+    "timeout",
+    "estimate",
+    "memory",
+    "cpus",
+    "gpu",
+    "after",
+}
 
 
 class QueueError(ValueError):
@@ -73,9 +91,10 @@ class Job:
 
     ``spec_hash`` identifies the job's definition (cwd, argv, env, outputs, timeout), so the
     status can flag a job whose definition changed after it ran. ``memory_bytes`` (the peak
-    memory estimate) and ``after`` (ids of earlier jobs that must be ``done`` first) only
-    schedule the job, so they are not part of the hash: adding them to a job that already ran
-    does not make it look changed.
+    memory estimate), ``cpus`` and ``gpu_bytes`` (what it takes from the machine-wide ledger)
+    and ``after`` (ids of earlier jobs that must be ``done`` first) only schedule the job, so
+    they are not part of the hash: adding them to a job that already ran does not make it look
+    changed.
     """
 
     id: str
@@ -88,6 +107,8 @@ class Job:
     spec_hash: str
     memory_bytes: int | None = None
     after: tuple[str, ...] = ()
+    cpus: int = 1
+    gpu_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -156,9 +177,11 @@ def expand(text: str, values: dict[str, str]) -> str:
         if name not in PLACEHOLDERS:
             raise QueueError(f"unknown placeholder {{{name}}} in {text!r}")
         if name not in values:
-            raise QueueError(
-                f"placeholder {{{name}}} in {text!r} has no value: set ${PLACEHOLDER_ENV[name]}"
-            )
+            if name in PLACEHOLDER_ENV:
+                hint = f"set ${PLACEHOLDER_ENV[name]}"
+            else:
+                hint = "the job declares no gpu"
+            raise QueueError(f"placeholder {{{name}}} in {text!r} has no value: {hint}")
         return values[name]
 
     return _PLACEHOLDER_RE.sub(sub, text)
@@ -217,15 +240,51 @@ def _spec_hash(spec: dict[str, Any]) -> str:
     return hashlib.sha256(blob).hexdigest()[:16]
 
 
-def _scheduling(
-    raw: dict[str, Any], defaults: dict[str, Any], where: str
-) -> tuple[int | None, tuple[str, ...]]:
-    """The job's ``memory`` estimate (own or default, bytes) and its ``after`` ids."""
+def parse_cpus(value: Any, where: str) -> int:
+    """A positive integer number of CPUs; raises :class:`QueueError` for anything else."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise QueueError(f"{where}: expected a positive integer number of CPUs, got {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class _Scheduling:
+    memory_bytes: int | None
+    cpus: int
+    gpu_bytes: int | None
+    after: tuple[str, ...]
+
+
+def _scheduling(raw: dict[str, Any], defaults: dict[str, Any], where: str) -> _Scheduling:
+    """The job's ``memory``, ``cpus`` and ``gpu`` (own or default) and its ``after`` ids."""
     if "memory" in raw:
         memory_bytes: int | None = parse_size(raw["memory"], f"{where}.memory")
     else:
         memory_bytes = defaults["memory"]
-    return memory_bytes, _str_list(raw.get("after", []), f"{where}.after", non_empty=False)
+    cpus = parse_cpus(raw["cpus"], f"{where}.cpus") if "cpus" in raw else defaults["cpus"]
+    if "gpu" in raw:
+        gpu_bytes: int | None = parse_size(raw["gpu"], f"{where}.gpu")
+    else:
+        gpu_bytes = defaults["gpu"]
+    after = _str_list(raw.get("after", []), f"{where}.after", non_empty=False)
+    return _Scheduling(memory_bytes, cpus, gpu_bytes, after)
+
+
+def _cwd(raw: dict[str, Any], root: Path, where: str) -> str:
+    """The job's ``cwd``: relative, and inside ``root`` once ``..`` and symlinks resolve."""
+    cwd = raw.get("cwd", ".")
+    if not isinstance(cwd, str) or Path(cwd).is_absolute():
+        raise QueueError(f"{where}: cwd must be a path relative to the repository root")
+    if not _inside((root / cwd).resolve(), root):
+        raise QueueError(f"{where}: cwd {cwd!r} leaves the repository root {root}")
+    return cwd
+
+
+def _no_gpu_placeholders(texts: list[str], where: str) -> None:
+    """Refuse ``{gpu_mib}`` / ``{gpu_fraction}`` in a job that declares no ``gpu``."""
+    for name in GPU_PLACEHOLDERS:
+        if uses_placeholder(texts, name):
+            raise QueueError(f"{where}: uses {{{name}}} but declares no gpu")
 
 
 def _parse_job(
@@ -243,11 +302,7 @@ def _parse_job(
     where = f"job {job_id!r}"
     _unknown_keys(raw, _JOB_KEYS, where)
 
-    cwd = raw.get("cwd", ".")
-    if not isinstance(cwd, str) or Path(cwd).is_absolute():
-        raise QueueError(f"{where}: cwd must be a path relative to the repository root")
-    if not _inside((root / cwd).resolve(), root):
-        raise QueueError(f"{where}: cwd {cwd!r} leaves the repository root {root}")
+    cwd = _cwd(raw, root, where)
 
     if "argv" not in raw:
         raise QueueError(f"{where}: argv is required")
@@ -272,7 +327,9 @@ def _parse_job(
     else:
         raise QueueError(f"{where}: no timeout (set it on the job or in [defaults])")
     estimate_s = parse_duration(raw["estimate"], f"{where}.estimate") if "estimate" in raw else None
-    memory_bytes, after = _scheduling(raw, defaults, where)
+    sched = _scheduling(raw, defaults, where)
+    if sched.gpu_bytes is None:
+        _no_gpu_placeholders([*argv, *env.values(), *outputs], where)
     spec = {
         "cwd": cwd,
         "argv": list(argv),
@@ -289,8 +346,10 @@ def _parse_job(
         timeout_s,
         estimate_s,
         _spec_hash(spec),
-        memory_bytes,
-        after,
+        sched.memory_bytes,
+        sched.after,
+        sched.cpus,
+        sched.gpu_bytes,
     )
 
 
@@ -301,7 +360,8 @@ def load_queue(path: Path) -> Queue:
     directory; job ids unique and usable as directory names; ``cwd`` relative and inside the
     root (after resolving ``..`` and symlinks); ``argv`` a non-empty list of strings whose
     first element is listed in ``[queue].programs``; env names valid and values strings;
-    only known placeholders; every job has a positive timeout; ``memory`` sizes valid;
+    only known placeholders (``{gpu_mib}`` / ``{gpu_fraction}`` only in a job with ``gpu``);
+    every job has a positive timeout; ``memory`` and ``gpu`` sizes and ``cpus`` valid;
     every ``after`` id names a job earlier in the file (so dependencies follow the file order
     and can never form a cycle) and not the job itself. Raises :class:`QueueError`
     on the first problem found. Whether ``cwd`` exists is checked when the job starts.
@@ -337,6 +397,8 @@ def load_queue(path: Path) -> Queue:
         if "timeout" in dtable
         else None,
         "memory": parse_size(dtable["memory"], "[defaults].memory") if "memory" in dtable else None,
+        "cpus": parse_cpus(dtable["cpus"], "[defaults].cpus") if "cpus" in dtable else 1,
+        "gpu": parse_size(dtable["gpu"], "[defaults].gpu") if "gpu" in dtable else None,
     }
 
     raw_jobs = data.get("job", [])
